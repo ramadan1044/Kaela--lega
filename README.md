@@ -1,2 +1,2 @@
 # Kaela--lega
-Kaela legality dan privacy policy 
+Kaela Terms of Service and Privacy Policy
