@@ -36,8 +36,8 @@ const ACTIVE_LISTEN_WINDOW_MS = 15000;
 const MIN_PCM_BYTES = 32000; // ~0,17 detik pada 48 kHz stereo 16-bit
 
 // Variasi ejaan nama "Kaela" yang umum muncul di hasil transkripsi Whisper
-const WAKE_WORD_REGEX = /\b(kaela|kayla|kaila|kela|keila|kaella|kyla|caila|cayla)\b/i;
-const GREETING_ONLY_REGEX = /^(halo|hai|hei|hey|eh|oi|woi|permisi|tes|test|ya|iya|kak|mbak|dek)?[\s,.:;!?-]*$/i;
+const WAKE_WORD_REGEX = /\b(kaela+h?|kaella+h?|kaila+h?|kailla+h?|kayla+h?|keila+h?|keyla+h?|kela|kyla+h?|caila+h?|cayla+h?|kae\s+la+h?|kai\s+la+h?|kay\s+la+h?|kaya\s*lah)\b/i;
+const GREETING_ONLY_REGEX = /^((halo|hai|hei|hey|eh|oi|woi|permisi|tes|test|ya|iya|kak|mbak|dek)[\s,.:;!?-]*)*$/i;
 
 const groq = new OpenAI({
   apiKey: process.env.GROQ_API_KEY,
@@ -76,7 +76,9 @@ function parseVoiceCommand(rawTranscript, userId, guildState) {
   if (hasWakeWord) {
     const withoutWakeWord = cleaned
       .replace(new RegExp(WAKE_WORD_REGEX.source, "ig"), "")
+      .replace(/\s+([,.:;!?])/g, "$1")
       .replace(/^[\s,.:;!?-]+/, "")
+      .replace(/\s+/g, " ")
       .trim();
 
     // Jika hanya memanggil "Kaela" / "Halo Kaela" tanpa pertanyaan
@@ -210,6 +212,7 @@ async function speakInVoice(guildState, text) {
   let pcmStream = null;
 
   try {
+    console.log("[TTS] Membuat audio suara...");
     await synthesizeEdgeTts(speechText, mp3Path);
 
     // Konversi MP3 TTS ke PCM 48 kHz stereo sesuai format native Discord
@@ -232,10 +235,15 @@ async function speakInVoice(guildState, text) {
 
     await new Promise((resolve, reject) => {
       const onStateChange = (oldState, newState) => {
+        if (newState.status === AudioPlayerStatus.Playing) {
+          console.log("[PLAYER] Kaela mulai berbicara di voice channel...");
+        }
+
         if (
           oldState.status !== AudioPlayerStatus.Idle &&
           newState.status === AudioPlayerStatus.Idle
         ) {
+          console.log("[PLAYER] Kaela selesai berbicara.");
           cleanup();
           resolve();
         }
@@ -289,13 +297,14 @@ async function transcribePcm(pcmBuffer, userId, guildState) {
       wavPath
     ]);
 
-    // Jalankan Whisper lokal
+    // Jalankan Whisper lokal dengan prompt agar lebih akurat menangkap "Kaela"
     await execFileAsync(
       "./whisper.cpp/build/bin/whisper-cli",
       [
         "-m", "./whisper.cpp/models/ggml-base.bin",
         "-f", wavPath,
         "-l", "id",
+        "--prompt", "Halo Kaela, Hiro.",
         "-otxt",
         "-of", outputBase
       ],
@@ -527,8 +536,9 @@ client.on(Events.MessageCreate, async (message) => {
           });
 
           decoder.on("error", (error) => {
-            console.error("[DECODER] Kesalahan:", error);
+            console.warn(`[DECODER] Paket audio tidak valid (${error.message}), dilewati.`);
             guildState.activeRecordings.delete(userId);
+            audioStream.destroy();
           });
 
           decoder.once("end", async () => {
@@ -559,6 +569,32 @@ client.on(Events.MessageCreate, async (message) => {
         cleanupGuildSession(message.guild.id);
         connection.destroy();
         throw error;
+      }
+    }
+
+    else if (command === "testvoice") {
+      const guildState = voiceSessions.get(message.guild.id);
+
+      if (!guildState) {
+        return message.reply(
+          "Kaela belum masuk voice channel. Ketik `!join` dulu ya!"
+        );
+      }
+
+      if (guildState.isSpeaking) {
+        return message.reply("Kaela sedang berbicara, tunggu sebentar ya.");
+      }
+
+      const sampleText =
+        args.join(" ").trim() ||
+        "Halo Hiro, tes suara berhasil. Kaela siap mendengarkan kamu di voice channel.";
+
+      guildState.isSpeaking = true;
+
+      try {
+        await speakInVoice(guildState, sampleText);
+      } finally {
+        guildState.isSpeaking = false;
       }
     }
 
