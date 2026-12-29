@@ -1,0 +1,23 @@
+# Dependencies Node.js
+node_modules/
+npm-debug.log*
+
+# Environment & Token Rahasia (wajib diabaikan!)
+.env
+.env.*
+!.env.example
+
+# File audio sementara hasil rekaman & TTS
+tmp/
+*.pcm
+*.wav
+*.mp3
+
+# Binary & model lokal Whisper (ukuran besar)
+whisper.cpp/
+*.bin
+
+# Log & file bawaan OS
+*.log
+.DS_Store
+Thumbs.db
