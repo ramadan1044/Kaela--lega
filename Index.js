@@ -1,6 +1,6 @@
 import "dotenv/config";
 
-import OpenAI from "openai";
+import OpenAI, { toFile } from "openai";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 
 import {
@@ -24,16 +24,23 @@ import {
 
 import prism from "prism-media";
 
-import { createReadStream } from "node:fs";
 import { writeFile, mkdir, readFile, rm } from "node:fs/promises";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 
 const PREFIX = "!";
 const TEMP_DIR = "./tmp";
+const STT_PROVIDER = (process.env.STT_PROVIDER || "groq").toLowerCase(); // "groq" | "local"
+const GROQ_STT_MODEL = process.env.GROQ_STT_MODEL || "whisper-large-v3-turbo";
+const GROQ_LLM_MODEL = process.env.GROQ_MODEL || "llama-3.3-70b-versatile";
 const TTS_VOICE = process.env.TTS_VOICE || "id-ID-GadisNeural";
+
+const SILENCE_DURATION_MS = 700;
 const ACTIVE_LISTEN_WINDOW_MS = 15000;
-const MIN_PCM_BYTES = 32000; // ~0,17 detik pada 48 kHz stereo 16-bit
+const MIN_PCM_BYTES = 64000; // ~0,33 detik pada 48 kHz stereo 16-bit
+const MIN_RMS = Number(process.env.MIN_RMS || 250);
+const MAX_QUEUE_SIZE = 2;
+const MAX_JOB_AGE_MS = 5000;
 
 // Variasi ejaan nama "Kaela" yang umum muncul di hasil transkripsi Whisper
 const WAKE_WORD_REGEX = /\b(kaela+h?|kaella+h?|kaila+h?|kailla+h?|kayla+h?|keila+h?|keyla+h?|kela|kyla+h?|caila+h?|cayla+h?|kae\s+la+h?|kai\s+la+h?|kay\s+la+h?|kaya\s*lah)\b/i;
@@ -57,6 +64,51 @@ function sanitizeForSpeech(text) {
     .replace(/\r?\n+/g, ". ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+// Konversi cepat PCM Discord (48 kHz stereo 16-bit) -> WAV (16 kHz mono 16-bit) langsung di JS + hitung volume RMS
+function pcm48kStereoToWav16kMono(pcmBuffer) {
+  const bytesPerGroup = 12; // 3 frame stereo (48 kHz / 3 = 16 kHz)
+  const outputSamples = Math.floor(pcmBuffer.length / bytesPerGroup);
+  const dataLength = outputSamples * 2;
+  const wavBuffer = Buffer.allocUnsafe(44 + dataLength);
+
+  // Header WAV standar (44 byte)
+  wavBuffer.write("RIFF", 0);
+  wavBuffer.writeUInt32LE(36 + dataLength, 4);
+  wavBuffer.write("WAVE", 8);
+  wavBuffer.write("fmt ", 12);
+  wavBuffer.writeUInt32LE(16, 16); // PCM chunk size
+  wavBuffer.writeUInt16LE(1, 20); // PCM format
+  wavBuffer.writeUInt16LE(1, 22); // Mono
+  wavBuffer.writeUInt32LE(16000, 24); // Sample rate 16 kHz
+  wavBuffer.writeUInt32LE(32000, 28); // Byte rate (16000 * 1 * 2)
+  wavBuffer.writeUInt16LE(2, 32); // Block align
+  wavBuffer.writeUInt16LE(16, 34); // Bits per sample
+  wavBuffer.write("data", 36);
+  wavBuffer.writeUInt32LE(dataLength, 40);
+
+  let sumSquares = 0;
+
+  for (let i = 0; i < outputSamples; i++) {
+    const offset = i * bytesPerGroup;
+    const avg = Math.round(
+      (pcmBuffer.readInt16LE(offset) +
+        pcmBuffer.readInt16LE(offset + 2) +
+        pcmBuffer.readInt16LE(offset + 4) +
+        pcmBuffer.readInt16LE(offset + 6) +
+        pcmBuffer.readInt16LE(offset + 8) +
+        pcmBuffer.readInt16LE(offset + 10)) / 6
+    );
+
+    const clamped = Math.max(-32768, Math.min(32767, avg));
+    wavBuffer.writeInt16LE(clamped, 44 + i * 2);
+    sumSquares += clamped * clamped;
+  }
+
+  const rms = outputSamples > 0 ? Math.sqrt(sumSquares / outputSamples) : 0;
+
+  return { wavBuffer, rms };
 }
 
 function parseVoiceCommand(rawTranscript, userId, guildState) {
@@ -128,9 +180,10 @@ Jika transkripsi kurang jelas, gunakan konteks untuk memahami kemungkinan maksud
   });
 
   const completion = await groq.chat.completions.create({
-    model: "openai/gpt-oss-20b",
+    model: GROQ_LLM_MODEL,
     messages: history,
-    max_completion_tokens: 300
+    max_completion_tokens: 200,
+    temperature: 0.7
   });
 
   const reply = completion.choices[0].message.content?.trim() || "";
@@ -148,24 +201,60 @@ Jika transkripsi kurang jelas, gunakan konteks untuk memahami kemungkinan maksud
   return reply;
 }
 
-async function synthesizeEdgeTts(text, outputMp3Path) {
+// Streaming Edge TTS -> pipe ffmpeg -> langsung ke Discord AudioPlayer (tanpa simpan file)
+async function speakInVoice(guildState, text) {
+  const speechText = sanitizeForSpeech(text);
+  if (!speechText) return;
+
+  const t0 = Date.now();
   const tts = new MsEdgeTTS();
 
+  await tts.setMetadata(
+    TTS_VOICE,
+    OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3
+  );
+
+  const ffmpeg = spawn(
+    "ffmpeg",
+    [
+      "-loglevel", "error",
+      "-f", "mp3",
+      "-i", "pipe:0",
+      "-f", "s16le",
+      "-ar", "48000",
+      "-ac", "2",
+      "pipe:1"
+    ],
+    { stdio: ["pipe", "pipe", "pipe"] }
+  );
+
+  let ffmpegStderr = "";
+  ffmpeg.stderr.on("data", (chunk) => {
+    ffmpegStderr += chunk.toString();
+  });
+
+  ffmpeg.stdin.on("error", () => {
+    // Abaikan EPIPE jika stream dihentikan lebih awal
+  });
+
+  const { audioStream } = tts.toStream(speechText);
+  audioStream.pipe(ffmpeg.stdin);
+
+  const resource = createAudioResource(ffmpeg.stdout, {
+    inputType: StreamType.Raw
+  });
+
+  const { player } = guildState;
+
   try {
-    await tts.setMetadata(
-      TTS_VOICE,
-      OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3
-    );
-
-    const { audioStream } = tts.toStream(text);
-    const chunks = [];
-
     await new Promise((resolve, reject) => {
       let settled = false;
+      let startedPlaying = false;
 
       const finish = () => {
         if (!settled) {
           settled = true;
+          cleanup();
           resolve();
         }
       };
@@ -173,131 +262,89 @@ async function synthesizeEdgeTts(text, outputMp3Path) {
       const fail = (error) => {
         if (!settled) {
           settled = true;
+          cleanup();
           reject(error);
         }
       };
 
-      audioStream.on("data", (chunk) => {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      });
-      audioStream.once("end", finish);
-      audioStream.once("close", finish);
-      audioStream.once("error", fail);
-    });
-
-    const audioBuffer = Buffer.concat(chunks);
-
-    if (audioBuffer.length === 0) {
-      throw new Error("Audio TTS kosong.");
-    }
-
-    await writeFile(outputMp3Path, audioBuffer);
-  } finally {
-    if (typeof tts.close === "function") {
-      tts.close();
-    }
-  }
-}
-
-async function speakInVoice(guildState, text) {
-  const speechText = sanitizeForSpeech(text);
-  if (!speechText) return;
-
-  await mkdir(TEMP_DIR, { recursive: true });
-
-  const fileId = `tts-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const mp3Path = `${TEMP_DIR}/${fileId}.mp3`;
-  const pcmOutPath = `${TEMP_DIR}/${fileId}.pcm`;
-
-  let pcmStream = null;
-
-  try {
-    console.log("[TTS] Membuat audio suara...");
-    await synthesizeEdgeTts(speechText, mp3Path);
-
-    // Konversi MP3 TTS ke PCM 48 kHz stereo sesuai format native Discord
-    await execFileAsync("ffmpeg", [
-      "-y",
-      "-i", mp3Path,
-      "-f", "s16le",
-      "-ar", "48000",
-      "-ac", "2",
-      pcmOutPath
-    ]);
-
-    pcmStream = createReadStream(pcmOutPath);
-
-    const resource = createAudioResource(pcmStream, {
-      inputType: StreamType.Raw
-    });
-
-    const { player } = guildState;
-
-    await new Promise((resolve, reject) => {
       const onStateChange = (oldState, newState) => {
-        if (newState.status === AudioPlayerStatus.Playing) {
-          console.log("[PLAYER] Kaela mulai berbicara di voice channel...");
+        if (newState.status === AudioPlayerStatus.Playing && !startedPlaying) {
+          startedPlaying = true;
+          console.log(`[PLAYER] Mulai berbicara (${Date.now() - t0}ms sejak TTS dimulai).`);
         }
 
         if (
           oldState.status !== AudioPlayerStatus.Idle &&
           newState.status === AudioPlayerStatus.Idle
         ) {
-          console.log("[PLAYER] Kaela selesai berbicara.");
-          cleanup();
-          resolve();
+          console.log("[PLAYER] Selesai berbicara.");
+          finish();
         }
       };
 
-      const onError = (error) => {
-        cleanup();
-        reject(error);
+      const onPlayerError = (error) => fail(error);
+      const onTtsError = (error) => fail(error);
+      const onFfmpegError = (error) => fail(error);
+      const onFfmpegClose = (code) => {
+        if (code !== 0 && !startedPlaying) {
+          fail(new Error(`ffmpeg keluar dengan kode ${code}: ${ffmpegStderr.trim()}`));
+        }
       };
 
       const cleanup = () => {
         player.off("stateChange", onStateChange);
-        player.off("error", onError);
+        player.off("error", onPlayerError);
+        audioStream.off("error", onTtsError);
+        ffmpeg.off("error", onFfmpegError);
+        ffmpeg.off("close", onFfmpegClose);
       };
 
       player.on("stateChange", onStateChange);
-      player.once("error", onError);
+      player.once("error", onPlayerError);
+      audioStream.once("error", onTtsError);
+      ffmpeg.once("error", onFfmpegError);
+      ffmpeg.once("close", onFfmpegClose);
+
       player.play(resource);
     });
   } finally {
-    if (pcmStream) {
-      pcmStream.destroy();
+    if (typeof tts.close === "function") {
+      tts.close();
     }
 
-    await rm(mp3Path, { force: true });
-    await rm(pcmOutPath, { force: true });
+    if (!ffmpeg.killed && ffmpeg.exitCode === null) {
+      ffmpeg.kill("SIGKILL");
+    }
   }
 }
 
-async function transcribePcm(pcmBuffer, userId, guildState) {
+async function transcribeWithGroq(wavBuffer) {
+  const response = await groq.audio.transcriptions.create({
+    file: await toFile(wavBuffer, "audio.wav", { type: "audio/wav" }),
+    model: GROQ_STT_MODEL,
+    language: "id",
+    prompt: "Halo Kaela, Hiro.",
+    response_format: "json",
+    temperature: 0
+  });
+
+  if (typeof response === "string") {
+    return response.trim();
+  }
+
+  return (response.text || "").trim();
+}
+
+async function transcribeWithLocalWhisper(wavBuffer, userId) {
   await mkdir(TEMP_DIR, { recursive: true });
 
   const fileId = `${userId}-${Date.now()}`;
-  const rawPath = `${TEMP_DIR}/${fileId}.pcm`;
   const wavPath = `${TEMP_DIR}/${fileId}.wav`;
   const outputBase = `${TEMP_DIR}/${fileId}`;
 
   try {
-    await writeFile(rawPath, pcmBuffer);
+    await writeFile(wavPath, wavBuffer);
 
-    // Ubah PCM Discord menjadi WAV 16 kHz mono
-    await execFileAsync("ffmpeg", [
-      "-y",
-      "-f", "s16le",
-      "-ar", "48000",
-      "-ac", "2",
-      "-i", rawPath,
-      "-ar", "16000",
-      "-ac", "1",
-      "-c:a", "pcm_s16le",
-      wavPath
-    ]);
-
-    // Jalankan Whisper lokal dengan prompt agar lebih akurat menangkap "Kaela"
     await execFileAsync(
       "./whisper.cpp/build/bin/whisper-cli",
       [
@@ -311,29 +358,49 @@ async function transcribePcm(pcmBuffer, userId, guildState) {
       { maxBuffer: 10 * 1024 * 1024 }
     );
 
-    const transcript = (await readFile(`${outputBase}.txt`, "utf8")).trim();
+    return (await readFile(`${outputBase}.txt`, "utf8")).trim();
+  } finally {
+    await rm(wavPath, { force: true });
+    await rm(`${outputBase}.txt`, { force: true });
+  }
+}
+
+async function transcribePcm(pcmBuffer, userId, guildState) {
+  const tStart = Date.now();
+
+  try {
+    const { wavBuffer, rms } = pcm48kStereoToWav16kMono(pcmBuffer);
+
+    if (rms < MIN_RMS) {
+      return; // Suara terlalu pelan / noise mic, abaikan sebelum panggil STT
+    }
+
+    const transcript =
+      STT_PROVIDER === "local"
+        ? await transcribeWithLocalWhisper(wavBuffer, userId)
+        : await transcribeWithGroq(wavBuffer);
+
+    const sttMs = Date.now() - tStart;
 
     if (!transcript) {
-      console.log("[WHISPER] Tidak ada ucapan yang dikenali.");
       return;
     }
 
-    console.log(`[WHISPER] (${userId}): ${transcript}`);
-
-    // Jika saat STT selesai Kaela sedang menjawab pengguna lain, lewati
+    // Jika saat STT selesai Kaela sedang berbicara, lewati
     if (guildState.isSpeaking) {
-      console.log("[KAELA] Sedang berbicara, ucapan dilewati.");
       return;
     }
 
     const parsed = parseVoiceCommand(transcript, userId, guildState);
 
     if (!parsed.triggered) {
-      console.log("[WAKE] Tidak menyebut 'Kaela', diabaikan.");
-      return;
+      return; // Obrolan biasa tanpa "Kaela", diabaikan tanpa memenuhi log
     }
 
+    console.log(`[WHISPER ${sttMs}ms] (${userId}): ${transcript}`);
+
     guildState.isSpeaking = true;
+    guildState.sttQueue.length = 0; // Kosongkan antrean lama saat Kaela mulai menjawab
 
     try {
       if (parsed.wakeOnly) {
@@ -343,14 +410,15 @@ async function transcribePcm(pcmBuffer, userId, guildState) {
         return;
       }
 
-      console.log(`[KAELA] Memahami pertanyaan: "${parsed.prompt}"`);
-
+      const tAi = Date.now();
       const reply = await askKaela(userId, parsed.prompt);
+      const aiMs = Date.now() - tAi;
 
       if (!reply) return;
 
-      console.log(`[KAELA] ${reply}`);
+      console.log(`[KAELA AI ${aiMs}ms] ${reply}`);
       await speakInVoice(guildState, reply);
+      console.log(`[TIMING] Total respons selesai: ${Date.now() - tStart}ms`);
     } catch (error) {
       console.error("[KAELA AI/TTS] Kesalahan:", error);
 
@@ -366,11 +434,7 @@ async function transcribePcm(pcmBuffer, userId, guildState) {
       guildState.isSpeaking = false;
     }
   } catch (error) {
-    console.error("[WHISPER] Kesalahan:", error);
-  } finally {
-    await rm(rawPath, { force: true });
-    await rm(wavPath, { force: true });
-    await rm(`${outputBase}.txt`, { force: true });
+    console.error(`[STT:${STT_PROVIDER}] Kesalahan:`, error);
   }
 }
 
@@ -383,6 +447,11 @@ async function processSttQueue(guildState) {
       const job = guildState.sttQueue.shift();
 
       if (guildState.isSpeaking) {
+        continue;
+      }
+
+      // Lewati rekaman yang sudah terlalu lama di antrean agar respons tetap real-time
+      if (Date.now() - job.createdAt > MAX_JOB_AGE_MS) {
         continue;
       }
 
@@ -421,7 +490,9 @@ client.once(Events.ClientReady, (bot) => {
   console.log("--------------------------------");
   console.log(`Kaela online: ${bot.user.tag}`);
   console.log("Prefix Command: !");
-  console.log(`Voice TTS: ${TTS_VOICE}`);
+  console.log(`STT: ${STT_PROVIDER === "local" ? "whisper.cpp (lokal)" : `Groq (${GROQ_STT_MODEL})`}`);
+  console.log(`LLM: Groq (${GROQ_LLM_MODEL})`);
+  console.log(`TTS: Edge TTS Streaming (${TTS_VOICE})`);
   console.log("Mode: Voice Wake Word ('Kaela') + Jawaban Suara");
   console.log("--------------------------------");
 });
@@ -507,12 +578,11 @@ client.on(Events.MessageCreate, async (message) => {
           if (guildState.activeRecordings.has(userId)) return;
 
           guildState.activeRecordings.add(userId);
-          console.log(`[VOICE] Pengguna mulai berbicara: ${userId}`);
 
           const audioStream = connection.receiver.subscribe(userId, {
             end: {
               behavior: EndBehaviorType.AfterSilence,
-              duration: 1000
+              duration: SILENCE_DURATION_MS
             }
           });
 
@@ -525,7 +595,7 @@ client.on(Events.MessageCreate, async (message) => {
           const pcmChunks = [];
 
           audioStream.on("error", (error) => {
-            console.error("[AUDIO STREAM] Kesalahan:", error);
+            console.warn(`[AUDIO STREAM] Kesalahan (${error.message}), dilewati.`);
             guildState.activeRecordings.delete(userId);
           });
 
@@ -541,23 +611,28 @@ client.on(Events.MessageCreate, async (message) => {
             audioStream.destroy();
           });
 
-          decoder.once("end", async () => {
+          decoder.once("end", () => {
             guildState.activeRecordings.delete(userId);
 
+            if (guildState.isSpeaking) return;
+
             const pcmBuffer = Buffer.concat(pcmChunks);
-            console.log(`[PCM] Audio terkumpul: ${pcmBuffer.length} byte`);
 
             if (pcmBuffer.length < MIN_PCM_BYTES) {
-              console.log("[PCM] Audio terlalu pendek, dilewati.");
               return;
             }
 
-            // Batasi antrean maksimal 3 agar CPU (mis. Termux) tidak menumpuk
-            if (guildState.sttQueue.length >= 3) {
+            // Simpan hanya antrean terbaru agar tidak menumpuk delay dari obrolan biasa
+            if (guildState.sttQueue.length >= MAX_QUEUE_SIZE) {
               guildState.sttQueue.shift();
             }
 
-            guildState.sttQueue.push({ pcmBuffer, userId });
+            guildState.sttQueue.push({
+              pcmBuffer,
+              userId,
+              createdAt: Date.now()
+            });
+
             processSttQueue(guildState);
           });
         });
